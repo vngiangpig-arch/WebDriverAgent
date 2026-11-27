@@ -14,6 +14,9 @@
 @interface GTFastTouchServer ()
 @property (nonatomic, assign) int serverSocket;
 @property (nonatomic, assign) BOOL running;
+@property (nonatomic, assign) CGFloat screenMin;
+@property (nonatomic, assign) CGFloat screenMax;
+@property (nonatomic, assign) CGFloat screenScale;
 @property (nonatomic, strong) dispatch_queue_t serverQueue;
 @property (nonatomic, strong) dispatch_queue_t synthQueue;
 @end
@@ -43,10 +46,27 @@
   self = [super init];
   if (self) {
     _serverSocket = -1;
+    _screenMin = 390.0;
+    _screenMax = 844.0;
+    _screenScale = 3.0;
     _serverQueue = dispatch_queue_create("com.gt.fasttouch.server", DISPATCH_QUEUE_SERIAL);
     _synthQueue = dispatch_queue_create("com.gt.fasttouch.synth", DISPATCH_QUEUE_SERIAL);
   }
   return self;
+}
+
+- (void)refreshScreenMetrics {
+  void (^readMetrics)(void) = ^{
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    self.screenMin = MIN(bounds.size.width, bounds.size.height);
+    self.screenMax = MAX(bounds.size.width, bounds.size.height);
+    self.screenScale = [UIScreen mainScreen].scale;
+  };
+  if ([NSThread isMainThread]) {
+    readMetrics();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), readMetrics);
+  }
 }
 
 - (void)startOnPort:(uint16_t)port {
@@ -54,6 +74,8 @@
   self.running = YES;
 
   dispatch_async(self.serverQueue, ^{
+    [self refreshScreenMetrics];
+
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
       self.running = NO;
@@ -82,7 +104,8 @@
     }
 
     self.serverSocket = sock;
-    NSLog(@"[GTFastTouchServer] Listening on TCP port %u", port);
+    NSLog(@"[GTFastTouchServer] Listening on TCP port %u (%.0fx%.0f @%.0fx)",
+          port, self.screenMin, self.screenMax, self.screenScale);
 
     while (self.running) {
       struct sockaddr_in clientAddr;
@@ -110,7 +133,7 @@
 
 - (void)handleClient:(int)clientSock {
   NSMutableData *buffer = [NSMutableData data];
-  uint8_t chunk[2048];
+  uint8_t chunk[4096];
 
   while (self.running) {
     ssize_t bytesRead = recv(clientSock, chunk, sizeof(chunk), 0);
@@ -140,66 +163,100 @@
 }
 
 /*
- * Giao thức lệnh TCP (kết thúc mỗi lệnh bằng \n):
- * - PING -> PONG:GT
- * - MULTI;sx1,sy1,ex1,ey1,durMs1,holdMs1;sx2,sy2,ex2,ey2,durMs2,holdMs2... -> OK
+ * Giao thức tổng quát (không khóa cứng kích thước hay số điểm):
+ * 1) PING -> PONG:GT
+ * 2) INFO -> INFO;<minDim>;<maxDim>;<scale>
+ * 3) PATH;<ori>;<NORM|ABS>;<finger1>;<finger2>;...
+ *    - ori: 1=Portrait, 2=PortraitUpsideDown, 3=LandscapeRight, 4=LandscapeLeft
+ *    - NORM: x, y nằm trong [0.0 .. 1.0], server tự nhân với kích thước thật theo ori
+ *    - ABS:  x, y là tọa độ point tuyệt đối
+ *    - fingerN: t0,x0,y0|t1,x1,y1|t2,x2,y2... (t tính bằng ms, tăng dần)
  */
 - (NSString *)processCommand:(NSString *)line {
   if ([line isEqualToString:@"PING"]) {
     return @"PONG:GT";
   }
 
-  if (![line hasPrefix:@"MULTI;"]) {
+  if ([line isEqualToString:@"INFO"]) {
+    return [NSString stringWithFormat:@"INFO;%.2f;%.2f;%.2f",
+            self.screenMin, self.screenMax, self.screenScale];
+  }
+
+  if (![line hasPrefix:@"PATH;"]) {
     return @"ERR:CMD";
   }
 
   NSArray<NSString *> *parts = [line componentsSeparatedByString:@";"];
-  if (parts.count < 2) return @"ERR:EMPTY";
+  if (parts.count < 4) return @"ERR:EMPTY";
+
+  NSInteger ori = [parts[1] integerValue];
+  if (ori < 1 || ori > 4) ori = 1;
+
+  BOOL isNorm = [parts[2] isEqualToString:@"NORM"];
+  BOOL isLandscape = (ori == 3 || ori == 4);
+  CGFloat w = isLandscape ? self.screenMax : self.screenMin;
+  CGFloat h = isLandscape ? self.screenMin : self.screenMax;
 
   __block BOOL success = NO;
   dispatch_sync(self.synthQueue, ^{
-    XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"GTFastTouch"];
-    NSUInteger addedPaths = 0;
+    @try {
+      XCSynthesizedEventRecord *record =
+          [[XCSynthesizedEventRecord alloc] initWithName:@"GT"
+                                    interfaceOrientation:(UIInterfaceOrientation)ori];
+      NSUInteger addedPaths = 0;
 
-    for (NSUInteger i = 1; i < parts.count; i++) {
-      NSArray<NSString *> *nums = [parts[i] componentsSeparatedByString:@","];
-      if (nums.count < 6) continue;
+      for (NSUInteger i = 3; i < parts.count; i++) {
+        NSString *fingerStr = parts[i];
+        if (fingerStr.length == 0) continue;
 
-      CGFloat sx = [nums[0] doubleValue];
-      CGFloat sy = [nums[1] doubleValue];
-      CGFloat ex = [nums[2] doubleValue];
-      CGFloat ey = [nums[3] doubleValue];
-      double durSec = MAX(0.005, [nums[4] doubleValue] / 1000.0);
-      double holdSec = MAX(0.0, [nums[5] doubleValue] / 1000.0);
+        NSArray<NSString *> *waypoints = [fingerStr componentsSeparatedByString:@"|"];
+        if (waypoints.count == 0) continue;
 
-      XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(sx, sy) offset:0.0];
-      double offset = 0.0;
+        XCPointerEventPath *path = nil;
+        double lastOffset = -1.0;
 
-      if (fabs(ex - sx) > 0.5 || fabs(ey - sy) > 0.5) {
-        offset += durSec;
-        [path moveToPoint:CGPointMake(ex, ey) atOffset:offset];
-      } else {
-        offset += durSec;
+        for (NSString *wp in waypoints) {
+          NSArray<NSString *> *vals = [wp componentsSeparatedByString:@","];
+          if (vals.count < 3) continue;
+
+          double tSec = MAX(0.0, [vals[0] doubleValue] / 1000.0);
+          CGFloat rx = [vals[1] doubleValue];
+          CGFloat ry = [vals[2] doubleValue];
+
+          CGFloat px = isNorm ? (MAX(0.0, MIN(1.0, rx)) * w) : rx;
+          CGFloat py = isNorm ? (MAX(0.0, MIN(1.0, ry)) * h) : ry;
+
+          if (!path) {
+            path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(px, py) offset:tSec];
+            lastOffset = tSec;
+          } else {
+            if (tSec <= lastOffset) tSec = lastOffset + 0.001;
+            [path moveToPoint:CGPointMake(px, py) atOffset:tSec];
+            lastOffset = tSec;
+          }
+        }
+
+        if (path) {
+          double liftOffset = MAX(lastOffset + 0.002, 0.005);
+          [path liftUpAtOffset:liftOffset];
+          [record addPointerEventPath:path];
+          addedPaths++;
+        }
       }
 
-      if (holdSec > 0.0) {
-        offset += holdSec;
+      if (addedPaths == 0) {
+        success = NO;
+        return;
       }
 
-      [path liftUpAtOffset:offset];
-      [record addPointerEventPath:path];
-      addedPaths++;
-    }
-
-    if (addedPaths == 0) {
+      NSError *error = nil;
+      success = [FBXCTestDaemonsProxy synthesizeEventWithRecord:record error:&error];
+      if (!success && error) {
+        NSLog(@"[GTFastTouchServer] Synth error: %@", error);
+      }
+    } @catch (NSException *ex) {
+      NSLog(@"[GTFastTouchServer] Exception: %@", ex);
       success = NO;
-      return;
-    }
-
-    NSError *error = nil;
-    success = [FBXCTestDaemonsProxy synthesizeEventWithRecord:record error:&error];
-    if (!success && error) {
-      NSLog(@"[GTFastTouchServer] Synth error: %@", error);
     }
   });
 
