@@ -63,6 +63,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName GT" "$APP_PATH/Info.plist" || \
             /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GT" "$APP_PATH/Info.plist"
 
+          find "$APP_PATH" -name "*.dSYM" -exec rm -rf {} +
           cp -r "$APP_PATH" Payload/
           zip -r GT.ipa Payload
 
