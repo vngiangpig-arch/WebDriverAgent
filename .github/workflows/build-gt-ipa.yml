@@ -1,0 +1,73 @@
+name: Build GT IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master, main ]
+
+jobs:
+  build-gt-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Inject GTFastTouchServer into Xcode project
+        run: |
+          gem install xcodeproj --no-document
+          ruby -e '
+            require "xcodeproj"
+            project_path = "WebDriverAgent.xcodeproj"
+            project = Xcodeproj::Project.open(project_path)
+            target = project.targets.find { |t| t.name == "WebDriverAgentLib" }
+            abort("Target WebDriverAgentLib not found") unless target
+
+            group = project.main_group.find_subpath("WebDriverAgentLib/Utilities", true)
+            ["GTFastTouchServer.h", "GTFastTouchServer.m"].each do |fname|
+              full_rel = "WebDriverAgentLib/Utilities/#{fname}"
+              existing = group.files.find { |f| f.path == fname || f.real_path.to_s.end_with?(full_rel) }
+              file_ref = existing || group.new_reference(fname)
+              if fname.end_with?(".m")
+                unless target.source_build_phase.files_references.include?(file_ref)
+                  target.add_file_references([file_ref])
+                end
+              end
+            end
+            project.save
+            puts "Injected GTFastTouchServer successfully."
+          '
+
+      - name: Build GT Runner (Unsigned)
+        run: |
+          xcodebuild build-for-testing \
+            -project WebDriverAgent.xcodeproj \
+            -scheme WebDriverAgentRunner \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Rename display name to GT and package GT.ipa
+        run: |
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "WebDriverAgentRunner-Runner.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Runner .app not found!"
+            exit 1
+          fi
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName GT" "$APP_PATH/Info.plist" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GT" "$APP_PATH/Info.plist"
+
+          cp -r "$APP_PATH" Payload/
+          zip -r GT.ipa Payload
+
+      - name: Upload GT.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GT-IPA
+          path: GT.ipa
